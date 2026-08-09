@@ -28,6 +28,11 @@ with st.sidebar:
     username = st.text_input("Sleeper username", value=DEFAULT_USER)
     league_name = st.text_input("League name", value=DEFAULT_LEAGUE)
     season = st.text_input("Season", value="2026")
+    draft_id_override = st.text_input(
+        "Optional Sleeper Draft ID",
+        value="",
+        help="Paste a draft ID here for a mock/practice draft. Leave blank to use the league draft automatically.",
+    ).strip()
     auto_refresh = st.toggle("Auto-refresh draft every 10 sec", value=True)
     st.divider()
     st.header("Rankings")
@@ -35,10 +40,13 @@ with st.sidebar:
     refresh_rankings = st.button("Refresh expert rankings", use_container_width=True)
 
 @st.cache_data(ttl=30, show_spinner=False)
-def connect(username: str, league_name: str, season: str):
+def connect(username: str, league_name: str, season: str, draft_id_override: str = ""):
     user, league = sleeper.find_league(username, league_name, season)
-    draft = sleeper.choose_draft(league["league_id"])
-    draft = sleeper.get_draft(draft["draft_id"])
+    if draft_id_override:
+        draft = sleeper.get_draft(draft_id_override)
+    else:
+        draft = sleeper.choose_draft(league["league_id"])
+        draft = sleeper.get_draft(draft["draft_id"])
     rid = sleeper.user_roster_id(league["league_id"], user["user_id"])
     return user, league, draft, rid
 
@@ -51,7 +59,7 @@ def all_players():
     return sleeper.get_all_players()
 
 try:
-    user, league, draft, my_roster_id = connect(username, league_name, season)
+    user, league, draft, my_roster_id = connect(username, league_name, season, draft_id_override)
 except Exception as e:
     st.error(f"Sleeper connection problem: {e}")
     st.stop()
@@ -103,6 +111,9 @@ if my_slot is None:
             break
 
 teams = int((draft.get("settings") or {}).get("teams") or league.get("total_rosters") or 12)
+
+if draft_id_override:
+    st.caption(f"Practice/manual draft mode • Draft ID `{draft.get('draft_id')}`")
 rounds = int((draft.get("settings") or {}).get("rounds") or 15)
 current_pick = len(picks) + 1
 my_pick_numbers = sleeper.snake_pick_numbers(my_slot or 10, teams, rounds)
