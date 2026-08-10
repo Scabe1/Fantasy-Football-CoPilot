@@ -122,7 +122,6 @@ def _qb_opportunity_cost(pos, counts, round_no):
 
 
 def _strategy_bonus(pos, counts, round_no):
-    # Soft roster-construction guidance; never stronger than a real tier/value edge.
     if round_no <= 7 and counts["RB"] == 1 and counts["WR"] >= 2:
         return {"WR": 2.5, "TE": 1.5, "RB": -2.0}.get(pos, 0.0)
     if round_no <= 6 and counts["RB"] >= 2:
@@ -178,7 +177,6 @@ def score_available(rankings, drafted_ids, my_picks, current_pick, next_pick, te
     df["consensus_rank"] = pd.to_numeric(df["consensus_rank"], errors="coerce")
     df["adp"] = pd.to_numeric(df.get("adp"), errors="coerce")
     df["sleeper_rank"] = pd.to_numeric(df.get("sleeper_rank"), errors="coerce")
-    # Sleeper's native search rank is useful as a platform-specific market signal; fallback to our export estimate.
     df["market_rank"] = df["sleeper_rank"].where(df["sleeper_rank"].between(1, 400), df["adp"])
     df = df.sort_values("consensus_rank").reset_index(drop=True)
     df["pos_rank"] = df.groupby("position").cumcount() + 1
@@ -220,6 +218,7 @@ def explain_pick(row, my_picks, next_pick):
     reasons = [f"multi-source value around #{rank:.1f}"]
     if not pd.isna(row.get("fp_rank")): reasons.append(f"FantasyPros #{float(row['fp_rank']):.0f}")
     if not pd.isna(row.get("flock_rank")): reasons.append(f"Flock #{float(row['flock_rank']):.1f}")
+    if not pd.isna(row.get("espn_rank")): reasons.append(f"ESPN PPR #{float(row['espn_rank']):.0f}")
     if not pd.isna(row.get("sleeper_rank")): reasons.append(f"Sleeper board rank about #{float(row['sleeper_rank']):.0f}")
     if row.get("qb_cost",0) <= -7: reasons.append("1QB opportunity cost pushes quarterbacks down here")
     if row.get("stack_bonus",0) > 0: reasons.append("small QB-pass-catcher stack tiebreaker")
@@ -231,3 +230,59 @@ def explain_pick(row, my_picks, next_pick):
         elif p < .45: reasons.append(f"real chance he is gone before pick {next_pick}")
         elif p > .75: reasons.append(f"good chance he survives to pick {next_pick}, so waiting is plausible")
     return "; ".join(reasons) + "."
+
+
+def choose_routes(scored: pd.DataFrame) -> list[tuple[str, pd.Series, str]]:
+    """Return distinct draft routes instead of four copies of the same ranking order."""
+    if scored.empty:
+        return []
+    routes = []
+    used = set()
+
+    # Pure board value ignores roster bonuses and asks: who has fallen furthest versus expert consensus?
+    value_pool = scored.sort_values(["consensus_rank", "draft_score"], ascending=[True, False])
+    best_value = value_pool.iloc[0]
+    routes.append(("Best Value", best_value, "Best pure expert-board value available.")); used.add(best_value.player_id)
+
+    # Turn leverage: prioritize a strong player unlikely to make it back, while another nearby value may survive.
+    leverage = scored.copy()
+    leverage["leverage_score"] = leverage["draft_score"] + leverage["survive_next"].fillna(.5).map(lambda p: (1-p)*10)
+    for _, r in leverage.sort_values("leverage_score", ascending=False).iterrows():
+        if r.player_id not in used:
+            routes.append(("Turn Leverage", r, "Take the player under more immediate market pressure and try to let a nearby value fall back.")); used.add(r.player_id); break
+
+    # Model's preferred total decision.
+    for _, r in scored.iterrows():
+        if r.player_id not in used:
+            routes.append(("My Pick", r, "Highest total Copilot score after value, roster build, TEP, QB cost, scarcity, stacks and survival.")); used.add(r.player_id); break
+
+    # Roster pivot must be a different position from the model's top recommendation if possible.
+    top_pos = scored.iloc[0].position
+    pivot_pool = scored[~scored["position"].eq(top_pos)]
+    for _, r in pivot_pool.iterrows():
+        if r.player_id not in used:
+            routes.append(("Roster Pivot", r, f"Best strong alternative away from {top_pos} if you want a different build path.")); used.add(r.player_id); break
+
+    return routes[:4]
+
+
+def projected_next_options(scored: pd.DataFrame, chosen_player_id: str, limit: int = 4) -> pd.DataFrame:
+    """Approximate next-pick candidates using current survival odds.
+
+    This is intentionally a projection, not a simulation of exact opponent picks. We favor
+    players with a realistic chance to survive and strong current Copilot scores.
+    """
+    if scored.empty:
+        return scored
+    pool = scored[scored["player_id"].astype(str) != str(chosen_player_id)].copy()
+    pool = pool[pool["survive_next"].fillna(.5) >= .35]
+    if pool.empty:
+        return pool
+    pool["next_pick_score"] = pool["draft_score"] + pool["survive_next"].fillna(.5) * 8
+    # Avoid showing four players from one position; one best per position first.
+    diverse = pool.sort_values("next_pick_score", ascending=False).groupby("position", as_index=False).head(1)
+    diverse = diverse.sort_values("next_pick_score", ascending=False)
+    if len(diverse) < limit:
+        extra = pool[~pool.player_id.isin(diverse.player_id)].sort_values("next_pick_score", ascending=False)
+        diverse = pd.concat([diverse, extra]).drop_duplicates("player_id")
+    return diverse.head(limit)
