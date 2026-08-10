@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import re
-import time
 import pandas as pd
 import streamlit as st
 
 import sleeper
 from rankings import build_consensus, load_uploaded_csv
-from engine import match_rankings_to_sleeper, score_available, explain_pick, roster_counts
+from engine import (
+    match_rankings_to_sleeper, score_available, explain_pick, roster_counts,
+    roster_build_label, action_label,
+)
 
-BUILD = "v0.3"
+BUILD = "v0.4"
 DEFAULT_USER = "Gabepvm3"
 DEFAULT_LEAGUE = "Premier Gridiron Association"
 
@@ -19,7 +21,6 @@ st.caption(f"Premier Gridiron Association • 12-team PPR • +0.5 reception pre
 
 
 def clean_draft_id(raw: str) -> str:
-    """Accept either a bare Sleeper draft ID or a pasted URL containing one."""
     raw = (raw or "").strip()
     if not raw:
         return ""
@@ -39,7 +40,7 @@ def connect(username: str, league_name: str, season: str, draft_id_override: str
     return user, league, draft, rid
 
 
-@st.cache_data(ttl=8, show_spinner=False)
+@st.cache_data(ttl=4, show_spinner=False)
 def live_picks(draft_id: str):
     return sleeper.get_picks(draft_id)
 
@@ -62,24 +63,18 @@ with st.sidebar:
     raw_draft_id = st.text_input(
         "Optional Sleeper Draft ID",
         value="",
-        help="For a mock/practice draft, paste the draft ID or the full Sleeper draft URL. Leave blank for the league's official draft.",
+        help="For a mock/practice draft, paste the draft ID or full Sleeper draft URL. Leave blank for the official league draft.",
     )
     draft_id_override = clean_draft_id(raw_draft_id)
-    auto_refresh = st.toggle("Auto-refresh draft every 10 sec", value=True)
+    auto_refresh = st.toggle("Live refresh every 5 sec", value=True)
 
     st.divider()
     st.header("Rankings")
     st.success("Default: bundled FantasyPros + Flock consensus")
     use_upload = st.toggle("Use uploaded CSV instead", value=False)
-    uploaded = st.file_uploader(
-        "CSV override",
-        type=["csv"],
-        disabled=not use_upload,
-        help="Optional advanced override. Normal draft use does not require a CSV upload.",
-    )
+    uploaded = st.file_uploader("CSV override", type=["csv"], disabled=not use_upload)
     st.caption(f"Build {BUILD}")
 
-# Always start from the audited bundled board. A manual upload is an explicit override only.
 try:
     rankings, rank_sources = bundled_rankings()
 except Exception as e:
@@ -91,24 +86,39 @@ if use_upload and uploaded is not None:
         override = load_uploaded_csv(uploaded)
         if override.empty:
             raise ValueError("The uploaded file produced zero usable player rows.")
-        rankings = override
-        rank_sources = [f"Uploaded override: {uploaded.name}"]
+        rankings, rank_sources = override, [f"Uploaded override: {uploaded.name}"]
     except Exception as e:
         st.sidebar.error(f"Upload ignored: {e}")
-        st.sidebar.info("Using the bundled FantasyPros + Flock board instead.")
+        st.sidebar.info("Using bundled FantasyPros + Flock instead.")
 
 try:
     user, league, draft, my_roster_id = connect(username, league_name, season, draft_id_override)
 except Exception as e:
     msg = str(e)
     if draft_id_override and "404" in msg:
-        st.error(
-            f"Sleeper could not find draft ID `{draft_id_override}`. This usually means the ID was copied incorrectly or the mock was replaced. "
-            "Paste the current mock draft URL/ID from Sleeper, or clear the field to use the official league draft."
-        )
+        st.error(f"Sleeper could not find draft ID `{draft_id_override}`. Paste the current mock URL/ID, or clear it for the official draft.")
     else:
         st.error(f"Sleeper connection problem: {e}")
     st.stop()
+
+# Lightweight watcher: the fragment polls only the picks endpoint. It triggers a full rerun
+# only when Sleeper's pick count changes, avoiding the old blocking sleep/manual-refresh behavior.
+@st.fragment(run_every="5s" if auto_refresh else None)
+def draft_watch():
+    try:
+        latest = sleeper.get_picks(draft["draft_id"])
+        count = len(latest)
+        key = f"watch_count_{draft['draft_id']}"
+        previous = st.session_state.get(key)
+        st.session_state[key] = count
+        if previous is not None and count != previous:
+            live_picks.clear()
+            st.rerun()
+        st.caption(f"🟢 Live watcher: {count} picks recorded")
+    except Exception:
+        st.caption("🟡 Live watcher temporarily unavailable")
+
+draft_watch()
 
 try:
     picks = live_picks(draft["draft_id"])
@@ -119,14 +129,12 @@ except Exception as e:
 
 matched = match_rankings_to_sleeper(rankings, players)
 if matched.empty:
-    st.error("No ranking rows matched to Sleeper players. The app refused to guess player identities.")
-    st.caption(f"Ranking sources: {' + '.join(rank_sources)} • input rows: {len(rankings)}")
+    st.error("No ranking rows matched to Sleeper players. The app refused to guess identities.")
     st.stop()
 
 my_slot = sleeper.draft_slot_for_user(draft, user["user_id"])
 if my_slot is None:
-    slot_map = draft.get("slot_to_roster_id") or {}
-    for slot, rid in slot_map.items():
+    for slot, rid in (draft.get("slot_to_roster_id") or {}).items():
         if my_roster_id is not None and int(rid) == int(my_roster_id):
             my_slot = int(slot)
             break
@@ -136,18 +144,15 @@ rounds = int((draft.get("settings") or {}).get("rounds") or 15)
 current_pick = len(picks) + 1
 slot_for_math = my_slot or 10
 my_pick_numbers = sleeper.snake_pick_numbers(slot_for_math, teams, rounds)
-next_pick = next((p for p in my_pick_numbers if p >= current_pick), None)
+my_current_or_next_pick = next((p for p in my_pick_numbers if p >= current_pick), None)
+# Critical: recommendation urgency must look to the pick AFTER the current/next user selection.
+following_pick = next((p for p in my_pick_numbers if my_current_or_next_pick is not None and p > my_current_or_next_pick), None)
 my_picks = sleeper.roster_from_picks(picks, user["user_id"], my_roster_id)
 drafted_ids = sleeper.picked_player_ids(picks)
 
 scored = score_available(
-    matched,
-    drafted_ids=drafted_ids,
-    my_picks=my_picks,
-    current_pick=current_pick,
-    next_pick=next_pick,
-    teams=teams,
-    roster_positions=league.get("roster_positions"),
+    matched, drafted_ids=drafted_ids, my_picks=my_picks, current_pick=current_pick,
+    next_pick=following_pick, teams=teams, roster_positions=league.get("roster_positions"),
 )
 
 if draft_id_override:
@@ -156,15 +161,18 @@ if draft_id_override:
 c1, c2, c3, c4 = st.columns(4)
 c1.metric("Draft slot", f"#{my_slot or '?'}")
 c2.metric("Current overall pick", current_pick)
-c3.metric("Your next pick", next_pick if next_pick is not None else "Done")
+c3.metric("Your next selection", my_current_or_next_pick if my_current_or_next_pick is not None else "Done")
 c4.metric("Players drafted", len(picks))
 
-st.caption("Ranking inputs: " + " + ".join(rank_sources) + f" • {len(matched)} players safely matched to Sleeper")
+round_no = max(1, (current_pick + teams - 1) // teams)
+st.caption("Ranking inputs: " + " + ".join(rank_sources) + f" • {len(matched)} safely matched • Build shape: {roster_build_label(my_picks, round_no)}")
 
-if next_pick == current_pick:
+if my_current_or_next_pick == current_pick:
     st.success("🔥 YOU ARE ON THE CLOCK")
-elif next_pick is not None:
-    st.info(f"Your next selection is pick **{next_pick}** ({max(next_pick - current_pick, 0)} picks away).")
+    if following_pick:
+        st.caption(f"Decision horizon: if you pass on someone now, your following selection is **{following_pick}**.")
+elif my_current_or_next_pick is not None:
+    st.info(f"Your next selection is pick **{my_current_or_next_pick}** ({max(my_current_or_next_pick-current_pick,0)} picks away).")
 
 st.subheader("🎯 What I would do right now")
 if scored.empty:
@@ -172,34 +180,24 @@ if scored.empty:
 else:
     for n in range(min(3, len(scored))):
         row = scored.iloc[n]
+        label = action_label(row)
+        prefix = "###" if n == 0 else "**"
         if n == 0:
-            st.markdown(f"### 1. {row['sleeper_name']} — {row['position']} ({row.get('team', '')})")
-            st.write(explain_pick(row, my_picks, next_pick))
+            st.markdown(f"### {n+1}. {row['sleeper_name']} — {row['position']} ({row.get('team','')}) · {label}")
+            st.write(explain_pick(row, my_picks, following_pick))
         else:
-            st.markdown(f"**{n + 1}. {row['sleeper_name']} — {row['position']} ({row.get('team', '')})**")
-            st.caption(explain_pick(row, my_picks, next_pick))
+            st.markdown(f"**{n+1}. {row['sleeper_name']} — {row['position']} ({row.get('team','')}) · {label}**")
+            st.caption(explain_pick(row, my_picks, following_pick))
 
 st.subheader("Best available / best value")
 show = scored.head(30).copy()
 if not show.empty:
     show["survive_to_next"] = show["survive_next"].map(lambda x: "—" if pd.isna(x) else f"{100*x:.0f}%")
-    cols = [
-        "sleeper_name", "position", "team", "consensus_rank", "flock_rank", "fp_rank",
-        "adp", "pos_rank", "survive_to_next", "draft_score", "injury_status"
-    ]
-    show = show[[c for c in cols if c in show.columns]]
-    show = show.rename(columns={
-        "sleeper_name": "Player",
-        "position": "Pos",
-        "team": "Team",
-        "consensus_rank": "Consensus",
-        "flock_rank": "Flock",
-        "fp_rank": "FantasyPros",
-        "adp": "Market Est.",
-        "pos_rank": "Pos Rank",
-        "survive_to_next": "Chance survives",
-        "draft_score": "Copilot Score",
-        "injury_status": "Injury",
+    cols = ["sleeper_name","position","team","consensus_rank","flock_rank","fp_rank","sleeper_rank","market_rank","pos_rank","survive_to_next","draft_score","injury_status"]
+    show = show[[c for c in cols if c in show.columns]].rename(columns={
+        "sleeper_name":"Player","position":"Pos","team":"Team","consensus_rank":"Consensus",
+        "flock_rank":"Flock","fp_rank":"FantasyPros","sleeper_rank":"Sleeper Rank","market_rank":"Market Rank",
+        "pos_rank":"Pos Rank","survive_to_next":"Chance survives","draft_score":"Copilot Score","injury_status":"Injury",
     })
     st.dataframe(show, hide_index=True, use_container_width=True)
 
@@ -212,58 +210,30 @@ with left:
         mine = []
         for p in my_picks:
             md = p.get("metadata") or {}
-            mine.append({
-                "Pick": p.get("pick_no"),
-                "Player": " ".join(x for x in [md.get("first_name"), md.get("last_name")] if x),
-                "Pos": md.get("position"),
-                "Team": md.get("team"),
-            })
+            mine.append({"Pick":p.get("pick_no"),"Player":" ".join(x for x in [md.get("first_name"),md.get("last_name")] if x),"Pos":md.get("position"),"Team":md.get("team")})
         st.dataframe(pd.DataFrame(mine), hide_index=True, use_container_width=True)
-        st.caption("Roster counts: " + ", ".join(f"{k} {v}" for k, v in roster_counts(my_picks).items()))
+        st.caption("Roster counts: " + ", ".join(f"{k} {v}" for k,v in roster_counts(my_picks).items()))
 
 with right:
     st.subheader("Your upcoming snake picks")
     upcoming = [p for p in my_pick_numbers if p >= current_pick][:6]
     st.write(" → ".join(str(x) for x in upcoming) if upcoming else "Draft complete")
-    if my_slot:
-        st.caption(f"This mock is using slot #{my_slot} in a {teams}-team snake draft.")
-    else:
-        st.caption("Sleeper did not expose your slot, so pick calculations are using the league default slot #10.")
+    if my_slot: st.caption(f"Slot #{my_slot} in a {teams}-team snake draft.")
 
 st.subheader("Ask the draft bot")
-question = st.text_input("Example: 'I already have two WRs — should I still take the WR at the top?'", key="draft_q")
-if question:
-    q = question.lower()
-    if scored.empty:
-        st.write("No available rankings to evaluate.")
+question = st.text_input("Example: 'I already have three WRs — should I still take another?'", key="draft_q")
+if question and not scored.empty:
+    q = question.lower(); best = scored.iloc[0]
+    if "rb" in q:
+        x = scored[scored.position.eq("RB")].head(1); st.write(f"Best RB available: **{x.iloc[0].sleeper_name}**." if not x.empty else "No ranked RB available.")
+    elif "wr" in q:
+        x = scored[scored.position.eq("WR")].head(1); st.write(f"Best WR available: **{x.iloc[0].sleeper_name}**." if not x.empty else "No ranked WR available.")
+    elif "te" in q:
+        x = scored[scored.position.eq("TE")].head(1); st.write(f"Best TE available: **{x.iloc[0].sleeper_name}**. TEP is already included." if not x.empty else "No ranked TE available.")
+    elif "qb" in q or "stack" in q:
+        x = scored[scored.position.eq("QB")].head(1)
+        st.write(f"Best QB available: **{x.iloc[0].sleeper_name}**. QB opportunity cost and any same-team pass-catcher stack are already included as small adjustments." if not x.empty else "No ranked QB available.")
     else:
-        top3 = scored.head(3)
-        names = ", ".join(f"{r.sleeper_name} ({r.position})" for _, r in top3.iterrows())
-        if "two wr" in q or "2 wr" in q or "another wr" in q or "second wr" in q:
-            best = top3.iloc[0]
-            if best["position"] == "WR":
-                st.write(f"Yes — I would not pass only because you already have WRs. **{best['sleeper_name']}** is still the highest-scoring option. {explain_pick(best, my_picks, next_pick)}")
-            else:
-                st.write(f"I would lean **{best['sleeper_name']} ({best['position']})** right now. The current top three are {names}.")
-        elif "rb" in q:
-            rb = scored[scored.position.eq("RB")].head(1)
-            st.write(f"Best RB available: **{rb.iloc[0].sleeper_name}**." if not rb.empty else "No ranked RB is available.")
-        elif "wr" in q:
-            wr = scored[scored.position.eq("WR")].head(1)
-            st.write(f"Best WR available: **{wr.iloc[0].sleeper_name}**." if not wr.empty else "No ranked WR is available.")
-        elif "te" in q:
-            te = scored[scored.position.eq("TE")].head(1)
-            st.write(f"Best TE available: **{te.iloc[0].sleeper_name}**. Your league gives TEs 1.5 points per reception." if not te.empty else "No ranked TE is available.")
-        elif "qb" in q:
-            qb = scored[scored.position.eq("QB")].head(1)
-            st.write(f"Best QB available: **{qb.iloc[0].sleeper_name}**." if not qb.empty else "No ranked QB is available.")
-        else:
-            best = scored.iloc[0]
-            st.write(f"My pick is **{best['sleeper_name']} ({best['position']})**. {explain_pick(best, my_picks, next_pick)}")
+        st.write(f"My pick is **{best['sleeper_name']} ({best['position']})** · {action_label(best)}. {explain_pick(best,my_picks,following_pick)}")
 
-st.caption("Decision-support only. Check late injury/news alerts before locking a pick.")
-
-if auto_refresh and draft.get("status") == "drafting":
-    time.sleep(10)
-    st.cache_data.clear()
-    st.rerun()
+st.caption("Decision-support only. Strategy bonuses are deliberately small so they cannot overpower a major value/tier edge.")
