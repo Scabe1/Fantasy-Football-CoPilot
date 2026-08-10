@@ -8,10 +8,10 @@ import sleeper
 from rankings import build_consensus, load_uploaded_csv
 from engine import (
     match_rankings_to_sleeper, score_available, explain_pick, roster_counts,
-    roster_build_label, action_label,
+    roster_build_label, action_label, choose_routes, projected_next_options,
 )
 
-BUILD = "v0.4"
+BUILD = "v0.5"
 DEFAULT_USER = "Gabepvm3"
 DEFAULT_LEAGUE = "Premier Gridiron Association"
 
@@ -70,7 +70,7 @@ with st.sidebar:
 
     st.divider()
     st.header("Rankings")
-    st.success("Default: bundled FantasyPros + Flock consensus")
+    st.success("Default: FantasyPros + Flock + ESPN PPR")
     use_upload = st.toggle("Use uploaded CSV instead", value=False)
     uploaded = st.file_uploader("CSV override", type=["csv"], disabled=not use_upload)
     st.caption(f"Build {BUILD}")
@@ -89,7 +89,7 @@ if use_upload and uploaded is not None:
         rankings, rank_sources = override, [f"Uploaded override: {uploaded.name}"]
     except Exception as e:
         st.sidebar.error(f"Upload ignored: {e}")
-        st.sidebar.info("Using bundled FantasyPros + Flock instead.")
+        st.sidebar.info("Using bundled expert board instead.")
 
 try:
     user, league, draft, my_roster_id = connect(username, league_name, season, draft_id_override)
@@ -101,8 +101,6 @@ except Exception as e:
         st.error(f"Sleeper connection problem: {e}")
     st.stop()
 
-# Lightweight watcher: the fragment polls only the picks endpoint. It triggers a full rerun
-# only when Sleeper's pick count changes, avoiding the old blocking sleep/manual-refresh behavior.
 @st.fragment(run_every="5s" if auto_refresh else None)
 def draft_watch():
     try:
@@ -145,8 +143,8 @@ current_pick = len(picks) + 1
 slot_for_math = my_slot or 10
 my_pick_numbers = sleeper.snake_pick_numbers(slot_for_math, teams, rounds)
 my_current_or_next_pick = next((p for p in my_pick_numbers if p >= current_pick), None)
-# Critical: recommendation urgency must look to the pick AFTER the current/next user selection.
 following_pick = next((p for p in my_pick_numbers if my_current_or_next_pick is not None and p > my_current_or_next_pick), None)
+pick_after_following = next((p for p in my_pick_numbers if following_pick is not None and p > following_pick), None)
 my_picks = sleeper.roster_from_picks(picks, user["user_id"], my_roster_id)
 drafted_ids = sleeper.picked_player_ids(picks)
 
@@ -170,34 +168,56 @@ st.caption("Ranking inputs: " + " + ".join(rank_sources) + f" • {len(matched)}
 if my_current_or_next_pick == current_pick:
     st.success("🔥 YOU ARE ON THE CLOCK")
     if following_pick:
-        st.caption(f"Decision horizon: if you pass on someone now, your following selection is **{following_pick}**.")
+        gap = following_pick - current_pick
+        st.caption(f"Turn leverage: you pick again at **{following_pick}**, only **{gap} picks** from now. The Copilot will actively consider take-one / risk-one-falling combinations.")
 elif my_current_or_next_pick is not None:
     st.info(f"Your next selection is pick **{my_current_or_next_pick}** ({max(my_current_or_next_pick-current_pick,0)} picks away).")
 
-st.subheader("🎯 What I would do right now")
-if scored.empty:
+st.subheader("🧭 Four ways to play this pick")
+routes = choose_routes(scored)
+if not routes:
     st.warning("No ranked players are currently available.")
 else:
-    for n in range(min(3, len(scored))):
-        row = scored.iloc[n]
-        label = action_label(row)
-        prefix = "###" if n == 0 else "**"
-        if n == 0:
-            st.markdown(f"### {n+1}. {row['sleeper_name']} — {row['position']} ({row.get('team','')}) · {label}")
-            st.write(explain_pick(row, my_picks, following_pick))
-        else:
-            st.markdown(f"**{n+1}. {row['sleeper_name']} — {row['position']} ({row.get('team','')}) · {label}**")
-            st.caption(explain_pick(row, my_picks, following_pick))
+    for idx, (route_name, row, route_reason) in enumerate(routes, start=1):
+        p = row.get("survive_next")
+        survive_txt = "unknown" if p is None or pd.isna(p) else f"{100*p:.0f}%"
+        st.markdown(f"### {idx}. {route_name}: {row['sleeper_name']} — {row['position']} ({row.get('team','')})")
+        st.caption(f"{action_label(row)} • Chance he reaches pick {following_pick}: {survive_txt}" if following_pick else action_label(row))
+        st.write(route_reason + " " + explain_pick(row, my_picks, following_pick))
 
-st.subheader("Best available / best value")
-show = scored.head(30).copy()
+        projected = projected_next_options(scored, row["player_id"], limit=4)
+        if following_pick and not projected.empty:
+            names = []
+            for _, nxt in projected.iterrows():
+                prob = nxt.get("survive_next")
+                prob_txt = "?" if prob is None or pd.isna(prob) else f"{100*prob:.0f}%"
+                names.append(f"{nxt['sleeper_name']} ({nxt['position']}, {prob_txt})")
+            st.caption(f"⏩ If you take {row['sleeper_name']} now, projected targets at #{following_pick}: " + " • ".join(names))
+
+    st.info("The projected-next-pick names are probability-based targets, not guarantees. They use current Sleeper market position and survival estimates; opponent-specific roster pressure is the next layer to add.")
+
+st.subheader("🔭 Next-pick time machine")
+if following_pick and not scored.empty:
+    st.write(f"If you are drafting at **#{current_pick}**, this section asks: *what might the board look like when you come back at #{following_pick}?*")
+    tm = projected_next_options(scored, chosen_player_id="__none__", limit=8).copy()
+    if not tm.empty:
+        tm["survive_pct"] = tm["survive_next"].map(lambda x: "—" if pd.isna(x) else f"{100*x:.0f}%")
+        tm = tm[[c for c in ["sleeper_name","position","team","consensus_rank","market_rank","survive_pct","draft_score"] if c in tm.columns]]
+        tm = tm.rename(columns={"sleeper_name":"Projected target","position":"Pos","team":"Team","consensus_rank":"Consensus","market_rank":"Sleeper/Market","survive_pct":f"Chance at #{following_pick}","draft_score":"Current Score"})
+        st.dataframe(tm, hide_index=True, use_container_width=True)
+else:
+    st.caption("No later pick is available to project yet.")
+
+st.subheader("📊 Best available / best value")
+show = scored.head(35).copy()
 if not show.empty:
     show["survive_to_next"] = show["survive_next"].map(lambda x: "—" if pd.isna(x) else f"{100*x:.0f}%")
-    cols = ["sleeper_name","position","team","consensus_rank","flock_rank","fp_rank","sleeper_rank","market_rank","pos_rank","survive_to_next","draft_score","injury_status"]
+    show["value_vs_pick"] = (current_pick - show["consensus_rank"]).round(1)
+    cols = ["sleeper_name","position","team","consensus_rank","flock_rank","fp_rank","espn_rank","sleeper_rank","market_rank","value_vs_pick","pos_rank","survive_to_next","draft_score","injury_status"]
     show = show[[c for c in cols if c in show.columns]].rename(columns={
         "sleeper_name":"Player","position":"Pos","team":"Team","consensus_rank":"Consensus",
-        "flock_rank":"Flock","fp_rank":"FantasyPros","sleeper_rank":"Sleeper Rank","market_rank":"Market Rank",
-        "pos_rank":"Pos Rank","survive_to_next":"Chance survives","draft_score":"Copilot Score","injury_status":"Injury",
+        "flock_rank":"Flock","fp_rank":"FantasyPros","espn_rank":"ESPN PPR","sleeper_rank":"Sleeper Rank","market_rank":"Market Rank",
+        "value_vs_pick":"Value vs Pick","pos_rank":"Pos Rank","survive_to_next":"Chance survives","draft_score":"Copilot Score","injury_status":"Injury",
     })
     st.dataframe(show, hide_index=True, use_container_width=True)
 
@@ -212,16 +232,20 @@ with left:
             md = p.get("metadata") or {}
             mine.append({"Pick":p.get("pick_no"),"Player":" ".join(x for x in [md.get("first_name"),md.get("last_name")] if x),"Pos":md.get("position"),"Team":md.get("team")})
         st.dataframe(pd.DataFrame(mine), hide_index=True, use_container_width=True)
-        st.caption("Roster counts: " + ", ".join(f"{k} {v}" for k,v in roster_counts(my_picks).items()))
+        counts = roster_counts(my_picks)
+        st.caption("Roster counts: " + ", ".join(f"{k} {v}" for k,v in counts.items()))
+        st.caption(f"Current build read: **{roster_build_label(my_picks, round_no)}**. This is descriptive, not a rule the model must obey.")
 
 with right:
     st.subheader("Your upcoming snake picks")
     upcoming = [p for p in my_pick_numbers if p >= current_pick][:6]
     st.write(" → ".join(str(x) for x in upcoming) if upcoming else "Draft complete")
     if my_slot: st.caption(f"Slot #{my_slot} in a {teams}-team snake draft.")
+    if following_pick and pick_after_following:
+        st.caption(f"Current decision window: #{my_current_or_next_pick} → #{following_pick}; after that, next return is #{pick_after_following}.")
 
 st.subheader("Ask the draft bot")
-question = st.text_input("Example: 'I already have three WRs — should I still take another?'", key="draft_q")
+question = st.text_input("Example: 'Who should I take now if I want Tee Higgins to fall back to me?'", key="draft_q")
 if question and not scored.empty:
     q = question.lower(); best = scored.iloc[0]
     if "rb" in q:
@@ -232,8 +256,12 @@ if question and not scored.empty:
         x = scored[scored.position.eq("TE")].head(1); st.write(f"Best TE available: **{x.iloc[0].sleeper_name}**. TEP is already included." if not x.empty else "No ranked TE available.")
     elif "qb" in q or "stack" in q:
         x = scored[scored.position.eq("QB")].head(1)
-        st.write(f"Best QB available: **{x.iloc[0].sleeper_name}**. QB opportunity cost and any same-team pass-catcher stack are already included as small adjustments." if not x.empty else "No ranked QB available.")
+        st.write(f"Best QB available: **{x.iloc[0].sleeper_name}**. QB opportunity cost and same-team stack value are included only as modest adjustments." if not x.empty else "No ranked QB available.")
+    elif "fall" in q or "wait" in q or "turn" in q:
+        waiters = scored.sort_values("survive_next", ascending=False).head(5)
+        names = ", ".join(f"{r.sleeper_name} ({100*r.survive_next:.0f}% to #{following_pick})" for _,r in waiters.iterrows() if pd.notna(r.survive_next))
+        st.write("Best current wait candidates: " + names + ".")
     else:
-        st.write(f"My pick is **{best['sleeper_name']} ({best['position']})** · {action_label(best)}. {explain_pick(best,my_picks,following_pick)}")
+        st.write(f"My highest total-score pick is **{best['sleeper_name']} ({best['position']})** · {action_label(best)}. {explain_pick(best,my_picks,following_pick)}")
 
-st.caption("Decision-support only. Strategy bonuses are deliberately small so they cannot overpower a major value/tier edge.")
+st.caption("Decision-support only. The model separates expert value, Sleeper market pressure, roster construction, TEP, QB opportunity cost, stacks and next-pick survival instead of treating one ranking list as gospel.")
