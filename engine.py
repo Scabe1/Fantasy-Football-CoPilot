@@ -4,7 +4,6 @@ import math
 import re
 import unicodedata
 from collections import Counter
-import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz
 
@@ -144,12 +143,13 @@ def _stack_bonus(pos, team, my_picks):
 
 
 def _tep_bonus(pos, pos_rank):
+    # TEP matters, but it is not allowed to turn an ordinary TE into a forced pick.
     if pos != "TE": return 0.0
-    if pos_rank <= 3: return 12.0
-    if pos_rank <= 6: return 8.0
-    if pos_rank <= 10: return 5.0
-    if pos_rank <= 16: return 2.5
-    return 1.0
+    if pos_rank <= 3: return 8.0
+    if pos_rank <= 6: return 5.0
+    if pos_rank <= 10: return 3.0
+    if pos_rank <= 16: return 1.5
+    return 0.5
 
 
 def _scarcity_bonus(df, idx, pos):
@@ -174,10 +174,13 @@ def score_available(rankings, drafted_ids, my_picks, current_pick, next_pick, te
     df = rankings[~rankings["player_id"].astype(str).isin({str(x) for x in drafted_ids})].copy()
     df = df[df["position"].isin(["QB", "RB", "WR", "TE"])].copy()
     if df.empty: return df
-    df["consensus_rank"] = pd.to_numeric(df["consensus_rank"], errors="coerce")
-    df["adp"] = pd.to_numeric(df.get("adp"), errors="coerce")
-    df["sleeper_rank"] = pd.to_numeric(df.get("sleeper_rank"), errors="coerce")
+    for c in ["consensus_rank", "flock_rank", "fp_rank", "adp", "sleeper_rank"]:
+        if c in df.columns:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
     df["market_rank"] = df["sleeper_rank"].where(df["sleeper_rank"].between(1, 400), df["adp"])
+    df["expert_vs_sleeper"] = df["market_rank"] - df["consensus_rank"]
+    df["fp_vs_sleeper"] = df["market_rank"] - df["fp_rank"] if "fp_rank" in df.columns else pd.NA
+    df["flock_vs_sleeper"] = df["market_rank"] - df["flock_rank"] if "flock_rank" in df.columns else pd.NA
     df = df.sort_values("consensus_rank").reset_index(drop=True)
     df["pos_rank"] = df.groupby("position").cumcount() + 1
     counts = roster_counts(my_picks); targets = _starter_targets(roster_positions)
@@ -213,16 +216,34 @@ def action_label(row):
     return "COIN FLIP"
 
 
+def _market_read(row):
+    if pd.isna(row.get("market_rank")):
+        return None
+    market = float(row["market_rank"])
+    expert = float(row["consensus_rank"])
+    gap = market - expert
+    if gap >= 8:
+        return f"experts are about {gap:.0f} spots higher than the Sleeper board — a meaningful room discount"
+    if gap >= 4:
+        return f"experts are about {gap:.0f} spots higher than Sleeper — modest value versus the room"
+    if gap <= -8:
+        return f"Sleeper is about {abs(gap):.0f} spots more aggressive than the experts — do not reach just to follow the room"
+    if gap <= -4:
+        return f"Sleeper is about {abs(gap):.0f} spots ahead of the expert consensus"
+    return "the expert board and Sleeper market are broadly aligned"
+
+
 def explain_pick(row, my_picks, next_pick):
     pos, rank, p = row["position"], row["consensus_rank"], row.get("survive_next")
-    reasons = [f"multi-source value around #{rank:.1f}"]
+    reasons = [f"FantasyPros/Flock consensus around #{rank:.1f}"]
     if not pd.isna(row.get("fp_rank")): reasons.append(f"FantasyPros #{float(row['fp_rank']):.0f}")
     if not pd.isna(row.get("flock_rank")): reasons.append(f"Flock #{float(row['flock_rank']):.1f}")
-    if not pd.isna(row.get("espn_rank")): reasons.append(f"ESPN PPR #{float(row['espn_rank']):.0f}")
-    if not pd.isna(row.get("sleeper_rank")): reasons.append(f"Sleeper board rank about #{float(row['sleeper_rank']):.0f}")
+    if not pd.isna(row.get("sleeper_rank")): reasons.append(f"Sleeper board about #{float(row['sleeper_rank']):.0f}")
+    market_read = _market_read(row)
+    if market_read: reasons.append(market_read)
     if row.get("qb_cost",0) <= -7: reasons.append("1QB opportunity cost pushes quarterbacks down here")
     if row.get("stack_bonus",0) > 0: reasons.append("small QB-pass-catcher stack tiebreaker")
-    if row.get("tep_bonus",0) >= 5: reasons.append("your +0.5 TE reception premium materially boosts him")
+    if row.get("tep_bonus",0) >= 3: reasons.append("1.5 PPR for TE receptions gives him a modest league-specific bump")
     if row.get("scarcity_bonus",0) >= 3: reasons.append(f"there is a tier drop behind him at {pos}")
     if row.get("need_bonus",0) >= 4: reasons.append(f"he fills a meaningful {pos} roster need")
     if p is not None and next_pick is not None:
@@ -233,45 +254,33 @@ def explain_pick(row, my_picks, next_pick):
 
 
 def choose_routes(scored: pd.DataFrame) -> list[tuple[str, pd.Series, str]]:
-    """Return distinct draft routes instead of four copies of the same ranking order."""
     if scored.empty:
         return []
     routes = []
     used = set()
-
-    # Pure board value ignores roster bonuses and asks: who has fallen furthest versus expert consensus?
     value_pool = scored.sort_values(["consensus_rank", "draft_score"], ascending=[True, False])
     best_value = value_pool.iloc[0]
-    routes.append(("Best Value", best_value, "Best pure expert-board value available.")); used.add(best_value.player_id)
+    routes.append(("Best Value", best_value, "Best pure FantasyPros/Flock expert-board value available.")); used.add(best_value.player_id)
 
-    # Turn leverage: prioritize a strong player unlikely to make it back, while another nearby value may survive.
     leverage = scored.copy()
     leverage["leverage_score"] = leverage["draft_score"] + leverage["survive_next"].fillna(.5).map(lambda p: (1-p)*10)
     for _, r in leverage.sort_values("leverage_score", ascending=False).iterrows():
         if r.player_id not in used:
-            routes.append(("Turn Leverage", r, "Take the player under more immediate market pressure and try to let a nearby value fall back.")); used.add(r.player_id); break
+            routes.append(("Turn Leverage", r, "Take the strong player under more immediate Sleeper market pressure and try to let a nearby value fall back.")); used.add(r.player_id); break
 
-    # Model's preferred total decision.
     for _, r in scored.iterrows():
         if r.player_id not in used:
-            routes.append(("My Pick", r, "Highest total Copilot score after value, roster build, TEP, QB cost, scarcity, stacks and survival.")); used.add(r.player_id); break
+            routes.append(("My Pick", r, "Highest total Copilot score after expert value, Sleeper market, roster build, TEP, QB cost, scarcity, stacks and survival.")); used.add(r.player_id); break
 
-    # Roster pivot must be a different position from the model's top recommendation if possible.
     top_pos = scored.iloc[0].position
     pivot_pool = scored[~scored["position"].eq(top_pos)]
     for _, r in pivot_pool.iterrows():
         if r.player_id not in used:
             routes.append(("Roster Pivot", r, f"Best strong alternative away from {top_pos} if you want a different build path.")); used.add(r.player_id); break
-
     return routes[:4]
 
 
 def projected_next_options(scored: pd.DataFrame, chosen_player_id: str, limit: int = 4) -> pd.DataFrame:
-    """Approximate next-pick candidates using current survival odds.
-
-    This is intentionally a projection, not a simulation of exact opponent picks. We favor
-    players with a realistic chance to survive and strong current Copilot scores.
-    """
     if scored.empty:
         return scored
     pool = scored[scored["player_id"].astype(str) != str(chosen_player_id)].copy()
@@ -279,7 +288,6 @@ def projected_next_options(scored: pd.DataFrame, chosen_player_id: str, limit: i
     if pool.empty:
         return pool
     pool["next_pick_score"] = pool["draft_score"] + pool["survive_next"].fillna(.5) * 8
-    # Avoid showing four players from one position; one best per position first.
     diverse = pool.sort_values("next_pick_score", ascending=False).groupby("position", as_index=False).head(1)
     diverse = diverse.sort_values("next_pick_score", ascending=False)
     if len(diverse) < limit:
